@@ -152,6 +152,7 @@ def search_arxiv(query_terms: List[str], year_from: Optional[int], year_to: Opti
             has_code=0, code_url="", has_diagram=0, keywords_hit="", note=""
         ))
     return papers
+
 def pick_oa_location(locations: list) -> tuple[str, str]:
     if not locations:
         return "", ""
@@ -574,6 +575,199 @@ def run_oneclick(args):
     run_download(args)
     print("[OK] 一步到位：检索 + 下载完成。")
 
+def normalize_venue(v: str) -> str:
+    """
+    归一化 venue 名称：
+    例如：
+        'CVPR 2024'
+        'IEEE CVPR'
+        'Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)'
+    都统一为：
+        'CVPR'
+    """
+
+    import re
+
+    if not v:
+        return "unknown"
+
+    original = v.strip()
+    s = original.lower()
+
+    # ----------------------------
+    # 1️⃣ 删除年份
+    # ----------------------------
+    s = re.sub(r"\b(19|20)\d{2}\b", " ", s)   # 4位年份
+    s = re.sub(r"\b'\d{2}\b", " ", s)        # '24 这种
+    s = re.sub(r"\s+", " ", s).strip()
+
+    # ----------------------------
+    # 2️⃣ 优先识别括号里的缩写 (CVPR) (ICCV) ...
+    # ----------------------------
+    m = re.search(r"\((cvpr|iccv|eccv|neurips|nips|iclr|icml|acl|emnlp|naacl|coling|aaai|ijcai)\)", original.lower())
+    if m:
+        key = m.group(1)
+        if key == "nips":
+            return "NeurIPS"
+        return key.upper()
+
+    # ----------------------------
+    # 3️⃣ 常见顶会/期刊映射
+    #    按长度排序，避免 NAACL 被 ACL 误匹配
+    # ----------------------------
+    mapping = [
+        ("neurips", "NeurIPS"),
+        ("nips", "NeurIPS"),
+        ("naacl", "NAACL"),
+        ("emnlp", "EMNLP"),
+        ("coling", "COLING"),
+        ("iclr", "ICLR"),
+        ("icml", "ICML"),
+        ("cvpr", "CVPR"),
+        ("iccv", "ICCV"),
+        ("eccv", "ECCV"),
+        ("aaai", "AAAI"),
+        ("ijcai", "IJCAI"),
+        ("tpami", "TPAMI"),
+        ("t-pami", "TPAMI"),
+        ("pami", "TPAMI"),
+        ("ijcv", "IJCV"),
+        ("jmlr", "JMLR"),
+        ("acl", "ACL"),
+    ]
+
+    for key, norm in mapping:
+        if re.search(rf"\b{re.escape(key)}\b", s):
+            return norm
+
+    # ----------------------------
+    # 4️⃣ 去掉噪声词（保留可读性）
+    # ----------------------------
+    noise_words = [
+        "proceedings of", "proceeding of", "the",
+        "international", "conference", "symposium",
+        "workshop", "annual",
+        "ieee", "acm", "cvf",
+        "journal", "transactions", "letters",
+        "on", "and"
+    ]
+
+    for w in noise_words:
+        s = re.sub(rf"\b{re.escape(w)}\b", " ", s)
+
+    s = re.sub(r"\s+", " ", s).strip()
+
+    if not s:
+        return "unknown"
+
+    # 首字母大写返回
+    return s.title()
+
+def run_stats(args):
+    """按 CSV 字段做分类统计（重点：venue 维度），输出 JSON + 多个 CSV。
+
+    输出：
+      - <outdir>/stats_summary.json
+      - <outdir>/venues_top.csv
+      - <outdir>/oa_host_top.csv
+      - <outdir>/years.csv
+      - <outdir>/sources.csv
+      - <outdir>/licenses_top.csv
+      - <outdir>/is_oa.csv
+      - <outdir>/has_code.csv
+      - <outdir>/source_x_has_code.csv
+      - <outdir>/year_x_has_code.csv
+    """
+    import json
+    import pandas as pd
+
+    df = pd.read_csv(args.csv, keep_default_na=False)
+
+    def _norm_cell(x: object) -> str:
+        s = str(x).strip()
+        if s in ("", "nan", "None", "null"):
+            return "unknown"
+        return s
+
+    # 统一关键字段的空值表示
+    for col in ("year", "venue", "oa_host", "source", "license", "is_oa", "has_code"):
+        if col in df.columns:
+            df[col] = df[col].map(_norm_cell)
+
+    # venue 归一化：新增一列 venue_norm
+    if "venue" in df.columns:
+        df["venue_norm"] = df["venue"].map(lambda x: normalize_venue(str(x)))
+    else:
+        df["venue_norm"] = "unknown"
+
+    os.makedirs(args.outdir, exist_ok=True)
+
+    def top_counts(col: str, topn: int) -> list[dict]:
+        if col not in df.columns:
+            return []
+        vc = df[col].astype(str).value_counts(dropna=False).head(topn)
+        return [{"key": str(k), "count": int(v)} for k, v in vc.items()]
+
+    summary = {
+        "total": int(len(df)),
+        "years": top_counts("year", 2000),
+        "sources": top_counts("source", 50),
+        # 核心：venue 维度
+        "venues_top": top_counts("venue_norm", args.topn),
+        "oa_host_top": top_counts("oa_host", args.topn),
+        "licenses_top": top_counts("license", args.topn),
+        "is_oa": top_counts("is_oa", 10),
+        "has_code": top_counts("has_code", 10),
+    }
+
+    cross = {}
+    if "source" in df.columns and "has_code" in df.columns:
+        cross["source_x_has_code"] = (
+            pd.crosstab(df["source"], df["has_code"]).reset_index().to_dict(orient="records")
+        )
+    if "year" in df.columns and "has_code" in df.columns:
+        # year 可能不是数值，按字符串统计即可
+        cross["year_x_has_code"] = (
+            pd.crosstab(df["year"], df["has_code"]).reset_index().to_dict(orient="records")
+        )
+
+    # 写 JSON
+    json_path = os.path.join(args.outdir, "stats_summary.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump({"summary": summary, "cross": cross}, f, ensure_ascii=False, indent=2)
+
+    # 写 CSV（utf-8-sig 方便 Excel 直接打开）
+    def _write_csv(name: str, items: list[dict]):
+        if not items:
+            return
+        pd.DataFrame(items).to_csv(
+            os.path.join(args.outdir, f"{name}.csv"),
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+    _write_csv("years", summary["years"])
+    _write_csv("sources", summary["sources"])
+    _write_csv("venues_top", summary["venues_top"])  # 这里仍叫 venues_top.csv，但内容是 venue_norm 的统计
+    _write_csv("oa_host_top", summary["oa_host_top"])
+    _write_csv("licenses_top", summary["licenses_top"])
+    _write_csv("is_oa", summary["is_oa"])
+    _write_csv("has_code", summary["has_code"])
+    for k, v in cross.items():
+        _write_csv(k, v)
+
+    # 控制台摘要（GUI 日志里会显示）
+    print(f"[STATS] total={summary['total']}")
+    if summary["venues_top"]:
+        print("[STATS] Top-venue:")
+        for x in summary["venues_top"][: min(10, len(summary["venues_top"]))]:
+            print(f"  - {x['key']}: {x['count']}")
+    if summary["oa_host_top"]:
+        print("[STATS] Top-host:")
+        for x in summary["oa_host_top"][: min(10, len(summary["oa_host_top"]))]:
+            print(f"  - {x['key']}: {x['count']}")
+    print(f"[OK] stats saved to: {args.outdir}")
+
 def main():
     p = argparse.ArgumentParser(description="Open OA Paper Tool (简洁稳定版)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -587,7 +781,6 @@ def main():
     pm.add_argument("--top", type=int, default=60)
     pm.add_argument("--csv", default="papers_ranked.csv")
     pm.add_argument("--must-github", action="store_true", help="仅保留带 GitHub 代码")
-
     pm.set_defaults(func=run_mine)
 
     # download
@@ -616,10 +809,15 @@ def main():
     poc.add_argument("--must-github", action="store_true", help="仅保留带 GitHub 代码")
     poc.set_defaults(func=run_oneclick)
 
+    # stats
+    ps = sub.add_parser("stats")
+    ps.add_argument("--csv", required=True)
+    ps.add_argument("--outdir", default="stats")
+    ps.add_argument("--topn", type=int, default=20, help="Top-N（如 Top venue/host/license）")
+    ps.set_defaults(func=run_stats)
+
     args = p.parse_args()
     args.func(args)
 
-
 if __name__ == "__main__":
     main()
-

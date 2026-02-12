@@ -24,11 +24,8 @@ class ProcessThread(QtCore.QThread):
     def run(self):
         try:
             self._stop_requested = False
-
-
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
-
 
             creationflags = 0
             startupinfo = None
@@ -43,9 +40,9 @@ class ProcessThread(QtCore.QThread):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=1,
-                universal_newlines=True,  # 文本模式
-                encoding="utf-8",  # 以 UTF-8 解码子进程输出
-                errors="replace",  # 少数不可解字符不致命
+                universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 creationflags=creationflags,
                 startupinfo=startupinfo,
@@ -117,7 +114,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.yearFrom.setValue(2021)
         self.yearTo = QtWidgets.QSpinBox()
         self.yearTo.setRange(1900, 2100)
-        self.yearTo.setValue(2025)
+        self.yearTo.setValue(2026)
         self.maxSpin = QtWidgets.QSpinBox()
         self.maxSpin.setRange(1, 5000)
         self.maxSpin.setValue(120)
@@ -142,9 +139,6 @@ class MainWindow(QtWidgets.QMainWindow):
         qgrid.addWidget(QtWidgets.QLabel("间隔时间率"), r, 2)
         qgrid.addWidget(self.rateSpin, r, 3)
         r += 1
-
-
-
         layout.addWidget(qgroup)
 
         # ======= 输出设置 =======
@@ -167,6 +161,15 @@ class MainWindow(QtWidgets.QMainWindow):
         pathLay.addWidget(self.pdfDirEdit, 1, 1, 1, 4)
         pathLay.addWidget(btnPdf, 1, 5)
 
+        # 统计输出目录
+        self.statsDirEdit = QtWidgets.QLineEdit(str(Path.cwd() / "stats"))
+        self.statsDirEdit.setMinimumWidth(500)
+        btnStatsDir = QtWidgets.QPushButton("统计结果目录")
+        btnStatsDir.clicked.connect(self.choose_statsdir)
+        pathLay.addWidget(QtWidgets.QLabel("Stats 输出目录"), 2, 0)
+        pathLay.addWidget(self.statsDirEdit, 2, 1, 1, 4)
+        pathLay.addWidget(btnStatsDir, 2, 5)
+
         self.startSpin = QtWidgets.QSpinBox()
         self.startSpin.setRange(1, 10**9)
         self.startSpin.setValue(1)
@@ -174,11 +177,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.endSpin.setRange(1, 10**9)
         self.endSpin.setValue(999999)
         self.overwriteCB = QtWidgets.QCheckBox("覆盖已存在（--overwrite）")
-        pathLay.addWidget(QtWidgets.QLabel("下载起始 idx（start）"), 2, 0)
-        pathLay.addWidget(self.startSpin, 2, 1)
-        pathLay.addWidget(QtWidgets.QLabel("下载结束 idx（end）"), 2, 2)
-        pathLay.addWidget(self.endSpin, 2, 3)
-        pathLay.addWidget(self.overwriteCB, 2, 4)
+        pathLay.addWidget(QtWidgets.QLabel("下载起始 idx（start）"), 3, 0)
+        pathLay.addWidget(self.startSpin, 3, 1)
+        pathLay.addWidget(QtWidgets.QLabel("下载结束 idx（end）"), 3, 2)
+        pathLay.addWidget(self.endSpin, 3, 3)
+        pathLay.addWidget(self.overwriteCB, 3, 4)
 
         layout.addWidget(pathGroup)
 
@@ -187,22 +190,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btnMine = QtWidgets.QPushButton("🔎 仅检索（mine）")
         self.btnOneClick = QtWidgets.QPushButton("⏬ 检索+下载（oneclick）")
         self.btnDownload = QtWidgets.QPushButton("📥 仅下载（download）")
+        self.btnStats = QtWidgets.QPushButton("📊 分类统计（stats）")
         self.btnStop = QtWidgets.QPushButton("⛔ 停止")
         self.btnStop.setEnabled(False)
         self.btnClear = QtWidgets.QPushButton("🧹 清空日志")
         self.btnOpenCSVDir = QtWidgets.QPushButton("📂 打开 CSV 目录")
         self.btnOpenPDFDir = QtWidgets.QPushButton("📂 打开 PDF 目录")
+        self.btnOpenStatsDir = QtWidgets.QPushButton("📂 打开 Stats 目录")
 
-        for b in [self.btnMine, self.btnOneClick, self.btnDownload, self.btnStop]:
+        for b in [self.btnMine, self.btnOneClick, self.btnDownload, self.btnStats, self.btnStop]:
             b.setMinimumWidth(150)
         btnLayout.addWidget(self.btnMine)
         btnLayout.addWidget(self.btnOneClick)
         btnLayout.addWidget(self.btnDownload)
+        btnLayout.addWidget(self.btnStats)
         btnLayout.addWidget(self.btnStop)
         btnLayout.addStretch(1)
         btnLayout.addWidget(self.btnClear)
         btnLayout.addWidget(self.btnOpenCSVDir)
         btnLayout.addWidget(self.btnOpenPDFDir)
+        btnLayout.addWidget(self.btnOpenStatsDir)
         layout.addLayout(btnLayout)
 
         # ======= 日志区 =======
@@ -217,10 +224,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btnMine.clicked.connect(self.run_mine)
         self.btnOneClick.clicked.connect(self.run_oneclick)
         self.btnDownload.clicked.connect(self.run_download)
+        self.btnStats.clicked.connect(self.run_stats)
         self.btnStop.clicked.connect(self.stop_running)
         self.btnClear.clicked.connect(lambda: self.logEdit.setPlainText(""))
         self.btnOpenCSVDir.clicked.connect(self.open_csv_dir)
         self.btnOpenPDFDir.clicked.connect(self.open_pdf_dir)
+        self.btnOpenStatsDir.clicked.connect(self.open_stats_dir)
 
     # ---------- 辅助 ----------
     def choose_csv(self):
@@ -237,6 +246,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if path:
             self.pdfDirEdit.setText(path)
 
+    def choose_statsdir(self):
+        path = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "选择统计结果目录", self.statsDirEdit.text()
+        )
+        if path:
+            self.statsDirEdit.setText(path)
+
     def append_log(self, text: str):
         cursor = self.logEdit.textCursor()
         cursor.movePosition(QtGui.QTextCursor.End)
@@ -248,6 +264,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btnMine.setEnabled(not running)
         self.btnOneClick.setEnabled(not running)
         self.btnDownload.setEnabled(not running)
+        self.btnStats.setEnabled(not running)
         self.btnStop.setEnabled(running)
 
     def ensure_main_exists(self) -> bool:
@@ -256,7 +273,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         return True
 
-    # === 拼接参数：只保留 must-github ===
     def build_common_args(self, subcmd: str):
         args = []
         if subcmd in ("mine", "oneclick"):
@@ -270,8 +286,6 @@ class MainWindow(QtWidgets.QMainWindow):
             args += ["--year-to", str(self.yearTo.value())]
             args += ["--max", str(self.maxSpin.value())]
             args += ["--top", str(self.topSpin.value())]
-
-
 
         csv_path = self.csvEdit.text().strip() or "papers_ranked.csv"
         args += ["--csv", csv_path]
@@ -342,6 +356,83 @@ class MainWindow(QtWidgets.QMainWindow):
     def run_download(self):
         self._run_cmd("download", extra_args=self.build_download_extra())
 
+    def normalize_venue(v: str) -> str:
+        """
+        归一化 venue 名称：把 'CVPR 2024' / 'IEEE CVPR' / 'Proceedings of the IEEE/CVF Conference on ... (CVPR)'
+        等统一成 'CVPR'（以及常见顶会/期刊缩写）。
+        """
+        import re
+
+        s = (v or "").strip()
+        if not s:
+            return "unknown"
+
+        s_low = s.lower()
+
+        # 去掉年份（例如 2024、'24）
+        s_low = re.sub(r"\b(19|20)\d{2}\b", " ", s_low)  # 4位年份
+        s_low = re.sub(r"\b'\d{2}\b", " ", s_low)  # '24 这种
+        s_low = re.sub(r"\s+", " ", s_low).strip()
+
+        # 去掉常见噪声词
+        noise = [
+            "proceedings of", "proceeding of", "the", "international", "conference",
+            "symposium", "workshop", "annual", "ieee", "acm", "springer", "elsevier",
+            "cvf", "computer vision foundation", "press", "journal", "transactions",
+            "letters", "on", "and"
+        ]
+        for w in noise:
+            s_low = re.sub(rf"\b{re.escape(w)}\b", " ", s_low)
+        s_low = re.sub(r"\s+", " ", s_low).strip()
+
+        # 规则：优先识别“括号里的缩写”(CVPR/ICCV/ECCV/NeurIPS/ICLR/ICML/ACL/EMNLP/NAACL/COLING/AAAI/IJCAI...)
+        # 例如："... (CVPR)"、"... (NeurIPS)" 等
+        m = re.search(r"\((cvpr|iccv|eccv|neurips|nips|iclr|icml|acl|emnlp|naacl|coling|aaai|ijcai)\)",
+                      (v or "").lower())
+        if m:
+            key = m.group(1)
+            return "NeurIPS" if key == "nips" else key.upper()
+
+        # 显式关键字映射（覆盖各种写法）
+        mapping = [
+            ("cvpr", "CVPR"),
+            ("iccv", "ICCV"),
+            ("eccv", "ECCV"),
+            ("neurips", "NeurIPS"),
+            ("nips", "NeurIPS"),
+            ("iclr", "ICLR"),
+            ("icml", "ICML"),
+            ("acl", "ACL"),
+            ("emnlp", "EMNLP"),
+            ("naacl", "NAACL"),
+            ("coling", "COLING"),
+            ("aaai", "AAAI"),
+            ("ijcai", "IJCAI"),
+            ("tpami", "TPAMI"),
+            ("t-pami", "TPAMI"),
+            ("pami", "TPAMI"),
+            ("ijcv", "IJCV"),
+            ("jmlr", "JMLR"),
+        ]
+
+        # 特殊：避免把 "NAACL" 误匹配成 "ACL"
+        # 所以按长度从长到短匹配
+        mapping_sorted = sorted(mapping, key=lambda x: len(x[0]), reverse=True)
+        for key, norm in mapping_sorted:
+            if re.search(rf"\b{re.escape(key)}\b", s_low):
+                return norm
+
+        # 如果没有命中，返回原始 venue 的“去年份、去多余空格”版本（保留可读性）
+        s_clean = re.sub(r"\b(19|20)\d{2}\b", "", (v or "")).strip()
+        s_clean = re.sub(r"\s+", " ", s_clean)
+        return s_clean if s_clean else "unknown"
+
+    def run_stats(self):
+        # 统计基于当前 CSV（重点：venue），输出到 statsDir
+        outdir = self.statsDirEdit.text().strip() or str(Path.cwd() / "stats")
+        extra = ["--outdir", outdir, "--topn", "30"]
+        self._run_cmd("stats", extra_args=extra)
+
     def open_csv_dir(self):
         csv_path = Path(self.csvEdit.text().strip() or "papers_ranked.csv")
         if csv_path.exists():
@@ -355,6 +446,13 @@ class MainWindow(QtWidgets.QMainWindow):
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(outdir.resolve())))
         else:
             self.append_log("[GUI] 下载文件夹不存在。")
+
+    def open_stats_dir(self):
+        outdir = Path(self.statsDirEdit.text().strip() or (Path.cwd() / "stats"))
+        if outdir.exists():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(outdir.resolve())))
+        else:
+            self.append_log("[GUI] Stats 目录不存在（先运行一次 📊 分类统计）。")
 
 
 def main():

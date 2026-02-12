@@ -1,0 +1,105 @@
+{
+  "summary": {
+    "total": 124,
+    "years": [
+      {
+        "key": "2026",
+        "count": 120
+      },
+      {
+        "key": "2025",
+        "count": 2
+      },
+      {
+        "key": "2024",
+        "count": 2
+      }
+    ],
+    "sources": [
+      {
+        "key": "arxiv",
+        "count": 120
+      },
+      {
+        "key": "openalex",
+        "count": 4
+      }
+    ],
+    "venues_top": [
+      {
+        "key": "Arxiv",
+        "count": 120
+      },
+      {
+        "key": "Unknown",
+        "count": 4
+      }
+    ],
+    "oa_host_top": [
+      {
+        "key": "arxiv.org",
+        "count": 120
+      },
+      {
+        "key": "doi.org",
+        "count": 4
+      }
+    ],
+    "licenses_top": [
+      {
+        "key": "arXiv-OA",
+        "count": 120
+      },
+      {
+        "key": "unknown",
+        "count": 3
+      },
+      {
+        "key": "cc-by",
+        "count": 1
+      }
+    ],
+    "is_oa": [
+      {
+        "key": "1",
+        "count": 120
+      },
+      {
+        "key": "0",
+        "count": 4
+      }
+    ],
+    "has_code": [
+      {
+        "key": "0",
+        "count": 124
+      }
+    ]
+  },
+  "cross": {
+    "source_x_has_code": [
+      {
+        "source": "arxiv",
+        "0": 120
+      },
+      {
+        "source": "openalex",
+        "0": 4
+      }
+    ],
+    "year_x_has_code": [
+      {
+        "year": "2024",
+        "0": 2
+      },
+      {
+        "year": "2025",
+        "0": 2
+      },
+      {
+        "year": "2026",
+        "0": 120
+      }
+    ]
+  }
+}
