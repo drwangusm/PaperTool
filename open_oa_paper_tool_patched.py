@@ -14,7 +14,7 @@ import requests
 import pandas as pd
 from dateutil import parser as dtparser
 from tqdm import tqdm
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -36,11 +36,13 @@ CSV_COLUMNS = [
     "rank","title","authors","year","venue","doi","arxiv_id","source",
     "is_oa","license","oa_url","oa_host","landing_url",
     "has_code","code_url","has_diagram","keywords_hit","note",
+    # 下载写回字段（你之前要求的）
+    "pdf_path","download_status","download_reason",
 ]
 
 PUBLISHER_HINTS = [
     "springer","nature","ieee","sciencedirect","wiley","acs","acm",
-    "frontiersin","mdpi","royalsociety","oup","cambridge","tandfonline"
+    "frontiersin","mdpi","royalsociety","oup","cambridge","tandfonline","sagepub"
 ]
 TOP_HOST_HINTS = [
     "openaccess.thecvf.com","cvf.com","neurips.cc","papers.nips.cc",
@@ -51,6 +53,77 @@ TOP_VENUE_HINTS = [
     "cvpr","iccv","eccv","neurips","nips","iclr","icml",
     "acl","emnlp","naacl","coling","aaai","ijcai","jmlr","tpami","ijcv"
 ]
+
+# -------------------- venue enrichment --------------------
+def infer_venue_from_urls(venue: str, landing_url: str, oa_url: str, source: str) -> str:
+    """
+    Infer a human-friendly venue/publisher/journal name when OpenAlex venue is empty.
+    Examples: CVPR / ICCV / ECCV / NeurIPS / IEEE Access / IEEE Xplore / MDPI / Springer ...
+    """
+    v = (venue or "").strip()
+    if v:
+        return v
+
+    url = (landing_url or oa_url or "").strip()
+    host = urlparse(url).netloc.lower() if url else ""
+    path = urlparse(url).path.lower() if url else ""
+    full = (host + path).lower()
+
+    # CVF OpenAccess (CVPR/ICCV/ECCV)
+    if "openaccess.thecvf.com" in host or host.endswith("cvf.com"):
+        # /CVPR2024/html/... or /ICCV2023/html/...
+        m = re.search(r"/(cvpr|iccv|eccv)(\d{4})", full, re.I)
+        if not m:
+            m = re.search(r"/(cvpr|iccv|eccv)\s*(\d{4})", full, re.I)
+        if m:
+            return m.group(1).upper()
+        return "CVF OpenAccess"
+
+    # Major conference portals
+    if "neurips.cc" in host or "papers.nips.cc" in host:
+        return "NeurIPS"
+    if "iclr.cc" in host:
+        return "ICLR"
+    if "proceedings.mlr.press" in host:
+        return "PMLR"
+    if "aclanthology.org" in host:
+        return "ACL Anthology"
+    if "aaai.org" in host:
+        return "AAAI"
+    if "ijcai.org" in host:
+        return "IJCAI"
+    if "jmlr.org" in host:
+        return "JMLR"
+
+    # IEEE: try to give more specific name if possible
+    if "ieeexplore.ieee.org" in host:
+        # 很多 IEEE Access 文章页会带 “IEEE Access” 出现在页面/引用里，但 URL 不稳定
+        # 这里先标平台，若 OpenAlex 有 source.display_name 会覆盖成更具体（IEEE Access）
+        return "IEEE Xplore"
+
+    # Publishers / platforms
+    if "mdpi.com" in host:
+        return "MDPI"
+    if "springer.com" in host:
+        return "Springer"
+    if "nature.com" in host:
+        return "Nature"
+    if "sciencedirect.com" in host:
+        return "ScienceDirect"
+    if "wiley.com" in host or "onlinelibrary.wiley.com" in host:
+        return "Wiley"
+    if "tandfonline.com" in host:
+        return "Taylor & Francis"
+    if "sagepub.com" in host:
+        return "SAGE"
+    if "acm.org" in host:
+        return "ACM"
+
+    if source == "arxiv" or "arxiv.org" in host:
+        return "arXiv"
+
+    return "unknown"
+
 
 def _sleep_with_rate(rate: float):
     import random
@@ -106,9 +179,14 @@ class Paper:
     has_diagram: int
     keywords_hit: str
     note: str
+    # download write-back
+    pdf_path: str = ""
+    download_status: str = ""
+    download_reason: str = ""
 
     def key(self) -> Tuple[str, str, str]:
         return (_norm_title(self.title), (self.doi or "").lower(), (self.arxiv_id or "").lower())
+
 
 def search_arxiv(query_terms: List[str], year_from: Optional[int], year_to: Optional[int], max_results: int) -> List[Paper]:
     query = " ".join([f"all:{q}" for q in query_terms])
@@ -147,13 +225,15 @@ def search_arxiv(query_terms: List[str], year_from: Optional[int], year_to: Opti
         if year_to and year and year > year_to:
             continue
         papers.append(Paper(
-            title=title, authors=authors, year=year, venue="arXiv", doi="", arxiv_id=arxiv_id,
-            source="arxiv", is_oa=1, license=license_, oa_url=oa_url, landing_url=landing_url,
+            title=title, authors=authors, year=year,
+            venue="arXiv", doi="", arxiv_id=arxiv_id, source="arxiv",
+            is_oa=1, license=license_, oa_url=oa_url, landing_url=landing_url,
             has_code=0, code_url="", has_diagram=0, keywords_hit="", note=""
         ))
     return papers
 
-def pick_oa_location(locations: list) -> tuple[str, str]:
+
+def pick_oa_location(locations: list) -> Tuple[str, str]:
     if not locations:
         return "", ""
     best_pub = best_repo = best_arxiv = None
@@ -173,8 +253,8 @@ def pick_oa_location(locations: list) -> tuple[str, str]:
             best_repo = best_repo or (pdf, land)
     return best_pub or best_repo or best_arxiv or ("", "")
 
+
 def search_openalex(query_terms: List[str], year_from: Optional[int], year_to: Optional[int], max_results: int) -> List[Paper]:
-    q = " ".join(query_terms)
     per_page = min(200, max_results)
     page = 1
     fetched = 0
@@ -201,20 +281,33 @@ def search_openalex(query_terms: List[str], year_from: Optional[int], year_to: O
         results = data.get("results", [])
         if not results:
             break
+
         for w in results:
             title = w.get("title") or ""
             year = w.get("publication_year")
-            venue = (w.get("host_venue") or {}).get("display_name") or ""
+
+            # 1) venue: prefer host_venue.display_name
+            venue = ((w.get("host_venue") or {}).get("display_name") or "").strip()
+
+            # 2) fallback: primary_location.source.display_name (often journal name like "IEEE Access")
+            if not venue:
+                venue = (((w.get("primary_location") or {}).get("source") or {}).get("display_name") or "").strip()
+
             doi = (w.get("doi") or "").replace("https://doi.org/", "")
             is_oa = 1 if w.get("is_oa") else 0
             license_ = (w.get("best_oa_location") or {}).get("license") or ""
+
             oa_url, landing_url = pick_oa_location(w.get("locations") or [])
             if not oa_url:
                 oa_url = (w.get("best_oa_location") or {}).get("url_for_pdf") or ""
             if not landing_url:
                 landing_url = (w.get("primary_location") or {}).get("landing_page_url") or ""
 
+            # 3) enrich if still empty
+            venue = infer_venue_from_urls(venue, landing_url, oa_url, source="openalex")
+
             authors = ", ".join([a.get("author", {}).get("display_name", "") for a in (w.get("authorships") or [])])
+
             arxiv_id = ""
             for loc in (w.get("locations") or []):
                 u = (loc or {}).get("url") or ""
@@ -235,37 +328,41 @@ def search_openalex(query_terms: List[str], year_from: Optional[int], year_to: O
                     break
 
             papers.append(Paper(
-                title=title, authors=authors, year=year, venue=venue, doi=doi, arxiv_id=arxiv_id,
-                source="openalex", is_oa=is_oa, license=license_, oa_url=oa_url or "",
-                landing_url=landing_url or "", has_code=1 if code_url else 0, code_url=code_url or "",
-                has_diagram=0, keywords_hit="", note=""
+                title=title, authors=authors, year=year,
+                venue=venue, doi=doi, arxiv_id=arxiv_id,
+                source="openalex", is_oa=is_oa, license=license_,
+                oa_url=oa_url or "", landing_url=landing_url or "",
+                has_code=1 if code_url else 0, code_url=code_url or "",
+                has_diagram=0, keywords_hit="", note="",
             ))
+
         fetched += len(results)
         page += 1
         _sleep_with_rate(DEFAULT_RATE)
+
     return papers
+
 
 def write_csv(papers: List[Paper], csv_path: str):
     os.makedirs(os.path.dirname(os.path.abspath(csv_path)) or ".", exist_ok=True)
     rows = []
     for i, p in enumerate(papers, 1):
         oa_host = urlparse(p.oa_url or p.landing_url or "").netloc
-        row = [i, p.title, p.authors, p.year or "", p.venue, p.doi, p.arxiv_id, p.source,
-               p.is_oa, p.license, p.oa_url, oa_host, p.landing_url,
-               p.has_code, p.code_url, p.has_diagram, p.keywords_hit, p.note]
+        row = [
+            i, p.title, p.authors, p.year or "", p.venue, p.doi, p.arxiv_id, p.source,
+            p.is_oa, p.license, p.oa_url, oa_host, p.landing_url,
+            p.has_code, p.code_url, p.has_diagram, p.keywords_hit, p.note,
+            p.pdf_path, p.download_status, p.download_reason
+        ]
         rows.append(row)
-    with open(csv_path, "w", newline='', encoding="utf-8") as f:
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(CSV_COLUMNS)
         writer.writerows(rows)
 
 
-
-import re
-from urllib.parse import urlparse, urljoin
-
+# -------------------- download utils (你原有逻辑保留) --------------------
 def _is_pdf_url_okay(url: str) -> bool:
-
     if not url or not url.lower().startswith(("http://", "https://")):
         return False
     try:
@@ -290,8 +387,7 @@ def _is_pdf_url_okay(url: str) -> bool:
     return False
 
 
-def _get_final_landing(landing_url: str) -> tuple[str, str]:
-
+def _get_final_landing(landing_url: str) -> Tuple[str, str]:
     if not landing_url:
         return "", ""
     try:
@@ -302,8 +398,7 @@ def _get_final_landing(landing_url: str) -> tuple[str, str]:
         return "", ""
 
 
-def _guess_pdf_from_rules(final_url: str) -> list[str]:
-
+def _guess_pdf_from_rules(final_url: str) -> List[str]:
     if not final_url:
         return []
     u = urlparse(final_url)
@@ -311,65 +406,41 @@ def _guess_pdf_from_rules(final_url: str) -> list[str]:
     path = (u.path or "")
     cands = []
 
-    # ACL
     if "aclanthology.org" in host:
         cands.append(final_url if final_url.lower().endswith(".pdf") else final_url.rstrip("/") + ".pdf")
-
-    # PMLR
     if "proceedings.mlr.press" in host and path.endswith(".html"):
         cands.append(final_url[:-5] + ".pdf")
-
-    # CVF (CVPR/ICCV/ECCV)
     if ("openaccess.thecvf.com" in host or host.endswith("cvf.com")) and path.endswith(".html"):
         cands.append(final_url[:-5] + ".pdf")
-
-    # JMLR
     if "jmlr.org" in host and path.endswith(".html"):
         cands.append(final_url[:-5] + ".pdf")
-
-    # MDPI
     if "mdpi.com" in host and not final_url.lower().endswith(".pdf"):
         cands.append(final_url.rstrip("/") + ".pdf")
-
-    # Springer
     if "springer.com" in host and "/article/" in path:
         doi = path.split("/article/")[-1]
         cands.append(urljoin(f"{u.scheme}://{u.netloc}", f"/content/pdf/{doi}.pdf"))
-
-    # SAGE
     if "sagepub.com" in host and "/doi/" in path:
         cands.append(final_url.replace("/doi/", "/doi/pdf/"))
-
-    # Wiley
     if ("wiley.com" in host or "onlinelibrary.wiley.com" in host) and "/doi/" in path:
         cands.append(final_url.replace("/doi/abs/", "/doi/pdf/").replace("/doi/full/", "/doi/pdf/"))
-
-    # Taylor & Francis
     if "tandfonline.com" in host and "/doi/" in path:
         cands.append(final_url.replace("/doi/full/", "/doi/pdf/"))
-
-    # ACM
     if "acm.org" in host and "/doi/" in path and "/pdf/" not in path:
         cands.append(final_url.replace("/doi/", "/doi/pdf/"))
-
-    # Nature
     if "nature.com" in host and "/articles/" in path and not final_url.lower().endswith(".pdf"):
         cands.append(final_url.rstrip("/") + ".pdf")
 
-    # IEEE（不一定都可）
     if "ieeexplore.ieee.org" in host:
         m = re.search(r"arnumber=(\d+)", final_url) or re.search(r"/document/(\d+)", path)
         if m:
             aid = m.group(1)
             cands.append(f"https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber={aid}")
 
-    # arXiv
     if "arxiv.org" in host:
         m = re.search(r"arxiv\.org/(abs|pdf)/([\w\.\-]+)", final_url, re.I)
         if m:
             cands.append(f"https://arxiv.org/pdf/{m.group(2)}.pdf")
 
-    # 去重
     out = []
     seen = set()
     for c in cands:
@@ -379,8 +450,7 @@ def _guess_pdf_from_rules(final_url: str) -> list[str]:
     return out
 
 
-def _guess_pdf_from_html(final_url: str, html: str) -> list[str]:
-    """从 HTML 正则提取 .pdf 直链候选。"""
+def _guess_pdf_from_html(final_url: str, html: str) -> List[str]:
     if not html:
         return []
     cands = []
@@ -395,7 +465,6 @@ def _guess_pdf_from_html(final_url: str, html: str) -> list[str]:
             except Exception:
                 pass
         cands.append(link)
-    # 去重
     out, seen = [], set()
     for c in cands:
         if c not in seen:
@@ -404,31 +473,21 @@ def _guess_pdf_from_html(final_url: str, html: str) -> list[str]:
     return out
 
 
-def resolve_pdf_url(oa_url: str, landing_url: str) -> tuple[str, str]:
-    """
-    返回 (pdf_url, why)：
-    - 已有 oa_url 且以 .pdf 结尾 → 直接返回
-    - 否则跟随 landing_url（或 oa_url）→ 规则改写 → HTML 兜底
-    """
-    # 直接可用的 pdf
-    if oa_url and oa_url.lower().startswith(("http://", "https://")) and oa_url.lower().split("?")[0].endswith(".pdf"):
+def resolve_pdf_url(oa_url: str, landing_url: str) -> Tuple[str, str]:
+    if oa_url and oa_url.lower().startswith(("http://", "https://")) and oa_url.lower().split("?", 1)[0].endswith(".pdf"):
         return oa_url, "oa_pdf_ext"
 
-    # 追跳到最终落地页
     final_url, html = _get_final_landing(landing_url or oa_url)
 
-    # 规则改写
     for cand in _guess_pdf_from_rules(final_url or ""):
         if _is_pdf_url_okay(cand):
             return cand, "rule_pdf"
 
-    # HTML 兜底
     for cand in _guess_pdf_from_html(final_url or "", html or ""):
         if _is_pdf_url_okay(cand):
             return cand, "html_pdf"
 
     return "", "no_pdf"
-
 
 
 def download_pdf(url: str, out_path: str, rate: float) -> Tuple[bool, str]:
@@ -437,7 +496,6 @@ def download_pdf(url: str, out_path: str, rate: float) -> Tuple[bool, str]:
     if not url.lower().startswith(("http://", "https://")):
         return False, "bad_scheme"
 
-    # 针对部分站点加 Referer，绕过 403
     host = urlparse(url).netloc.lower()
     headers = {"User-Agent": "Mozilla/5.0"}
     if "mdpi.com" in host:
@@ -473,7 +531,7 @@ def download_pdf(url: str, out_path: str, rate: float) -> Tuple[bool, str]:
     return False, "failed"
 
 
-
+# -------------------- CLI actions --------------------
 def run_mine(args):
     query_terms = args.query
     year_from, year_to, max_results, top_k = args.year_from, args.year_to, args.max, args.top
@@ -485,24 +543,29 @@ def run_mine(args):
     arxiv_list = search_arxiv(query_terms, year_from, year_to, max_results)
     print(f"[INFO] arXiv 返回 {len(arxiv_list)} 条")
     all_papers.extend(openalex_list + arxiv_list)
+
     uniq = {(p.key()): p for p in all_papers}.values()
     papers = list(uniq)[:top_k]
     print(f"[INFO] 去重后剩余 {len(papers)} 条，写入 CSV: {args.csv}")
     write_csv(papers, args.csv)
     print("[OK] CSV 生成完成。")
 
+
 def run_download(args):
-    # 1) 读取 CSV（防止空值被 NaN 污染）
     df = pd.read_csv(args.csv, keep_default_na=False)
     os.makedirs(args.outdir, exist_ok=True)
 
-    # 2) 计算下载范围与进度条
+    for col in ["pdf_path", "download_status", "download_reason"]:
+        if col not in df.columns:
+            df[col] = ""
+
     start_idx = max(1, int(getattr(args, "start", 1)))
     end_idx = int(getattr(args, "end", 999999))
     end_idx = min(len(df), end_idx)
     if end_idx < start_idx:
         print(f"[WARN] 范围为空: start={start_idx}, end={end_idx}, CSV 行数={len(df)}")
         return
+
     rng = range(start_idx - 1, end_idx)
     pbar = tqdm(rng, desc="Downloading PDFs", unit="paper", total=end_idx - (start_idx - 1))
 
@@ -511,313 +574,102 @@ def run_download(args):
     for i in pbar:
         row = df.iloc[i]
         title = str(row.get("title", "") or "")
-        authors = str(row.get("authors", "") or "")
         year = str(row.get("year", "") or "").strip()
         oa_url = (row.get("oa_url", "") or "").strip()
         landing_url = (row.get("landing_url", "") or "").strip()
         arxiv_id = (str(row.get("arxiv_id", "")) or "").strip()
 
-        # 3) 智能解析 PDF 直链（含规则、HTML 兜底）
+        # 仅重试失败
+        if getattr(args, "retry_failed", False):
+            if str(row.get("download_status", "") or "").strip().lower() == "ok":
+                skip += 1
+                continue
+
         pdf_url, why = resolve_pdf_url(oa_url, landing_url)
-
-        # 4) 还没有的话，用 arXiv 回退
-        if (not pdf_url) and re.match(r"^\d{4}\.\d{4,5}(v\d+)?$", arxiv_id):
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-            why = "arxiv_fallback"
-
-        # 5) 组织输出路径（按年份分文件夹，且避免非法字符）
-        first_author = authors.split(",")[0].strip() if authors else "unknown"
-        safe_author = re.sub(r"[\\/:*?\"<>|]+", "_", first_author) or "unknown"
-        safe_title = re.sub(r"[\\/:*?\"<>|]+", "_", title)[:80] or "untitled"
-        subdir = year if year and year.lower() != "nan" else "unknown"
-        out_dir = os.path.join(args.outdir, subdir)
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, f"{safe_author}_{safe_title}.pdf")
-
-        print(f"📘 正在下载: {title[:80]}  [{why or 'raw'}]")
-
-        # 5.1) 如果无直链，算作跳过（不是失败）
         if not pdf_url:
-            skip += 1
-            print(f"[SKIP] 未解析到 PDF 直链: {title[:80]}\n")
-            continue
-
-        # 5.2) 已存在且不覆盖 -> 跳过
-        if os.path.exists(out_path) and not getattr(args, "overwrite", False):
-            skip += 1
-            print(f"[SKIP] 已存在: {out_path}\n")
-            continue
-
-        # 5.3) 同名冲突处理（仅当不覆盖且文件已存在时）
-        if os.path.exists(out_path) and not getattr(args, "overwrite", False):
-            base, ext = os.path.splitext(out_path)
-            k = 1
-            while os.path.exists(f"{base}({k}){ext}"):
-                k += 1
-            out_path = f"{base}({k}){ext}"
-
-        # 6) 执行下载
-        status, note = download_pdf(pdf_url, out_path, getattr(args, "rate", DEFAULT_RATE))
-
-        if status:
-            ok += 1
-            print(f"[OK] 保存到: {out_path}\n")
-        else:
+            df.at[i, "download_status"] = "no_pdf"
+            df.at[i, "download_reason"] = why
+            df.at[i, "pdf_path"] = ""
             fail += 1
-            print(f"[FAIL] {title[:80]} | {note}\n")
+            continue
 
-    print(f"[SUMMARY] 成功 {ok} | 跳过 {skip} | 失败 {fail} | 共 {end_idx - (start_idx - 1)} 篇 | 目录 {args.outdir}")
+        safe_name = re.sub(r"[\\/:*?\"<>|]+", "_", (title[:90] or "paper").strip())
+        fn = f"{int(row.get('rank', i+1)):06d}_{year}_{safe_name}.pdf".replace(" ", "_")
+        out_path = os.path.join(args.outdir, fn)
+
+        if os.path.exists(out_path) and (not getattr(args, "overwrite", False)):
+            df.at[i, "download_status"] = "ok"
+            df.at[i, "download_reason"] = "exists"
+            df.at[i, "pdf_path"] = out_path
+            ok += 1
+            continue
+
+        success, reason = download_pdf(pdf_url, out_path, float(args.rate))
+        if success:
+            df.at[i, "download_status"] = "ok"
+            df.at[i, "download_reason"] = reason
+            df.at[i, "pdf_path"] = out_path
+            ok += 1
+        else:
+            df.at[i, "download_status"] = "fail"
+            df.at[i, "download_reason"] = reason
+            df.at[i, "pdf_path"] = ""
+            fail += 1
+
+    df.to_csv(args.csv, index=False, encoding="utf-8")
+    print(f"[OK] 下载完成: ok={ok}, fail={fail}, skip={skip}. CSV 已写回: {args.csv}")
 
 
-
-def run_oneclick(args):
-    run_mine(args)
-    run_download(args)
-    print("[OK] 一步到位：检索 + 下载完成。")
-
-def normalize_venue(v: str) -> str:
-    """
-    归一化 venue 名称：
-    例如：
-        'CVPR 2024'
-        'IEEE CVPR'
-        'Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)'
-    都统一为：
-        'CVPR'
-    """
-
-    import re
-
-    if not v:
-        return "unknown"
-
-    original = v.strip()
-    s = original.lower()
-
-    # ----------------------------
-    # 1️⃣ 删除年份
-    # ----------------------------
-    s = re.sub(r"\b(19|20)\d{2}\b", " ", s)   # 4位年份
-    s = re.sub(r"\b'\d{2}\b", " ", s)        # '24 这种
-    s = re.sub(r"\s+", " ", s).strip()
-
-    # ----------------------------
-    # 2️⃣ 优先识别括号里的缩写 (CVPR) (ICCV) ...
-    # ----------------------------
-    m = re.search(r"\((cvpr|iccv|eccv|neurips|nips|iclr|icml|acl|emnlp|naacl|coling|aaai|ijcai)\)", original.lower())
-    if m:
-        key = m.group(1)
-        if key == "nips":
-            return "NeurIPS"
-        return key.upper()
-
-    # ----------------------------
-    # 3️⃣ 常见顶会/期刊映射
-    #    按长度排序，避免 NAACL 被 ACL 误匹配
-    # ----------------------------
-    mapping = [
-        ("neurips", "NeurIPS"),
-        ("nips", "NeurIPS"),
-        ("naacl", "NAACL"),
-        ("emnlp", "EMNLP"),
-        ("coling", "COLING"),
-        ("iclr", "ICLR"),
-        ("icml", "ICML"),
-        ("cvpr", "CVPR"),
-        ("iccv", "ICCV"),
-        ("eccv", "ECCV"),
-        ("aaai", "AAAI"),
-        ("ijcai", "IJCAI"),
-        ("tpami", "TPAMI"),
-        ("t-pami", "TPAMI"),
-        ("pami", "TPAMI"),
-        ("ijcv", "IJCV"),
-        ("jmlr", "JMLR"),
-        ("acl", "ACL"),
-    ]
-
-    for key, norm in mapping:
-        if re.search(rf"\b{re.escape(key)}\b", s):
-            return norm
-
-    # ----------------------------
-    # 4️⃣ 去掉噪声词（保留可读性）
-    # ----------------------------
-    noise_words = [
-        "proceedings of", "proceeding of", "the",
-        "international", "conference", "symposium",
-        "workshop", "annual",
-        "ieee", "acm", "cvf",
-        "journal", "transactions", "letters",
-        "on", "and"
-    ]
-
-    for w in noise_words:
-        s = re.sub(rf"\b{re.escape(w)}\b", " ", s)
-
-    s = re.sub(r"\s+", " ", s).strip()
-
-    if not s:
-        return "unknown"
-
-    # 首字母大写返回
-    return s.title()
-
-def run_stats(args):
-    """按 CSV 字段做分类统计（重点：venue 维度），输出 JSON + 多个 CSV。
-
-    输出：
-      - <outdir>/stats_summary.json
-      - <outdir>/venues_top.csv
-      - <outdir>/oa_host_top.csv
-      - <outdir>/years.csv
-      - <outdir>/sources.csv
-      - <outdir>/licenses_top.csv
-      - <outdir>/is_oa.csv
-      - <outdir>/has_code.csv
-      - <outdir>/source_x_has_code.csv
-      - <outdir>/year_x_has_code.csv
-    """
-    import json
-    import pandas as pd
-
-    df = pd.read_csv(args.csv, keep_default_na=False)
-
-    def _norm_cell(x: object) -> str:
-        s = str(x).strip()
-        if s in ("", "nan", "None", "null"):
-            return "unknown"
-        return s
-
-    # 统一关键字段的空值表示
-    for col in ("year", "venue", "oa_host", "source", "license", "is_oa", "has_code"):
-        if col in df.columns:
-            df[col] = df[col].map(_norm_cell)
-
-    # venue 归一化：新增一列 venue_norm
-    if "venue" in df.columns:
-        df["venue_norm"] = df["venue"].map(lambda x: normalize_venue(str(x)))
-    else:
-        df["venue_norm"] = "unknown"
-
-    os.makedirs(args.outdir, exist_ok=True)
-
-    def top_counts(col: str, topn: int) -> list[dict]:
-        if col not in df.columns:
-            return []
-        vc = df[col].astype(str).value_counts(dropna=False).head(topn)
-        return [{"key": str(k), "count": int(v)} for k, v in vc.items()]
-
-    summary = {
-        "total": int(len(df)),
-        "years": top_counts("year", 2000),
-        "sources": top_counts("source", 50),
-        # 核心：venue 维度
-        "venues_top": top_counts("venue_norm", args.topn),
-        "oa_host_top": top_counts("oa_host", args.topn),
-        "licenses_top": top_counts("license", args.topn),
-        "is_oa": top_counts("is_oa", 10),
-        "has_code": top_counts("has_code", 10),
-    }
-
-    cross = {}
-    if "source" in df.columns and "has_code" in df.columns:
-        cross["source_x_has_code"] = (
-            pd.crosstab(df["source"], df["has_code"]).reset_index().to_dict(orient="records")
-        )
-    if "year" in df.columns and "has_code" in df.columns:
-        # year 可能不是数值，按字符串统计即可
-        cross["year_x_has_code"] = (
-            pd.crosstab(df["year"], df["has_code"]).reset_index().to_dict(orient="records")
-        )
-
-    # 写 JSON
-    json_path = os.path.join(args.outdir, "stats_summary.json")
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump({"summary": summary, "cross": cross}, f, ensure_ascii=False, indent=2)
-
-    # 写 CSV（utf-8-sig 方便 Excel 直接打开）
-    def _write_csv(name: str, items: list[dict]):
-        if not items:
-            return
-        pd.DataFrame(items).to_csv(
-            os.path.join(args.outdir, f"{name}.csv"),
-            index=False,
-            encoding="utf-8-sig",
-        )
-
-    _write_csv("years", summary["years"])
-    _write_csv("sources", summary["sources"])
-    _write_csv("venues_top", summary["venues_top"])  # 这里仍叫 venues_top.csv，但内容是 venue_norm 的统计
-    _write_csv("oa_host_top", summary["oa_host_top"])
-    _write_csv("licenses_top", summary["licenses_top"])
-    _write_csv("is_oa", summary["is_oa"])
-    _write_csv("has_code", summary["has_code"])
-    for k, v in cross.items():
-        _write_csv(k, v)
-
-    # 控制台摘要（GUI 日志里会显示）
-    print(f"[STATS] total={summary['total']}")
-    if summary["venues_top"]:
-        print("[STATS] Top-venue:")
-        for x in summary["venues_top"][: min(10, len(summary["venues_top"]))]:
-            print(f"  - {x['key']}: {x['count']}")
-    if summary["oa_host_top"]:
-        print("[STATS] Top-host:")
-        for x in summary["oa_host_top"][: min(10, len(summary["oa_host_top"]))]:
-            print(f"  - {x['key']}: {x['count']}")
-    print(f"[OK] stats saved to: {args.outdir}")
-
-def main():
-    p = argparse.ArgumentParser(description="Open OA Paper Tool (简洁稳定版)")
+def build_parser():
+    p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # mine
-    pm = sub.add_parser("mine")
-    pm.add_argument("--query", nargs="+", required=True)
-    pm.add_argument("--year-from", type=int)
-    pm.add_argument("--year-to", type=int)
-    pm.add_argument("--max", type=int, default=120)
-    pm.add_argument("--top", type=int, default=60)
-    pm.add_argument("--csv", default="papers_ranked.csv")
-    pm.add_argument("--must-github", action="store_true", help="仅保留带 GitHub 代码")
-    pm.set_defaults(func=run_mine)
+    p_mine = sub.add_parser("mine")
+    p_mine.add_argument("--query", nargs="+", required=True)
+    p_mine.add_argument("--year-from", type=int, default=None)
+    p_mine.add_argument("--year-to", type=int, default=None)
+    p_mine.add_argument("--max", type=int, default=120)
+    p_mine.add_argument("--top", type=int, default=600)
+    p_mine.add_argument("--csv", type=str, default="papers_ranked.csv")
 
-    # download
-    pdn = sub.add_parser("download")
-    pdn.add_argument("--csv", required=True)
-    pdn.add_argument("--outdir", default="pdfs")
-    pdn.add_argument("--start", type=int, default=1)
-    pdn.add_argument("--end", type=int, default=999999)
-    pdn.add_argument("--rate", type=float, default=DEFAULT_RATE)
-    pdn.add_argument("--overwrite", action="store_true", help="若已存在同名文件则覆盖")  # ← 新增
-    pdn.set_defaults(func=run_download)
+    p_dl = sub.add_parser("download")
+    p_dl.add_argument("--csv", type=str, required=True)
+    p_dl.add_argument("--outdir", type=str, required=True)
+    p_dl.add_argument("--rate", type=float, default=1.0)
+    p_dl.add_argument("--start", type=int, default=1)
+    p_dl.add_argument("--end", type=int, default=999999)
+    p_dl.add_argument("--overwrite", action="store_true")
+    p_dl.add_argument("--retry-failed", dest="retry_failed", action="store_true")
 
-    # oneclick
-    poc = sub.add_parser("oneclick")
-    poc.add_argument("--query", nargs="+", required=True)
-    poc.add_argument("--year-from", type=int)
-    poc.add_argument("--year-to", type=int)
-    poc.add_argument("--max", type=int, default=120)
-    poc.add_argument("--top", type=int, default=60)
-    poc.add_argument("--csv", default="papers_ranked.csv")
-    poc.add_argument("--outdir", default="pdfs")
-    poc.add_argument("--rate", type=float, default=DEFAULT_RATE)
-    poc.add_argument("--start", type=int, default=1)
-    poc.add_argument("--end", type=int, default=999999)
-    poc.add_argument("--overwrite", action="store_true", help="若已存在同名文件则覆盖")
-    poc.add_argument("--must-github", action="store_true", help="仅保留带 GitHub 代码")
-    poc.set_defaults(func=run_oneclick)
+    p_one = sub.add_parser("oneclick")
+    p_one.add_argument("--query", nargs="+", required=True)
+    p_one.add_argument("--year-from", type=int, default=None)
+    p_one.add_argument("--year-to", type=int, default=None)
+    p_one.add_argument("--max", type=int, default=120)
+    p_one.add_argument("--top", type=int, default=600)
+    p_one.add_argument("--csv", type=str, default="papers_ranked.csv")
+    p_one.add_argument("--outdir", type=str, required=True)
+    p_one.add_argument("--rate", type=float, default=1.0)
+    p_one.add_argument("--start", type=int, default=1)
+    p_one.add_argument("--end", type=int, default=999999)
+    p_one.add_argument("--overwrite", action="store_true")
+    p_one.add_argument("--retry-failed", dest="retry_failed", action="store_true")
 
-    # stats
-    ps = sub.add_parser("stats")
-    ps.add_argument("--csv", required=True)
-    ps.add_argument("--outdir", default="stats")
-    ps.add_argument("--topn", type=int, default=20, help="Top-N（如 Top venue/host/license）")
-    ps.set_defaults(func=run_stats)
+    return p
 
-    args = p.parse_args()
-    args.func(args)
+
+def main():
+    args = build_parser().parse_args()
+    if args.cmd == "mine":
+        run_mine(args)
+    elif args.cmd == "download":
+        run_download(args)
+    elif args.cmd == "oneclick":
+        run_mine(args)
+        run_download(args)
+    else:
+        raise SystemExit(2)
+
 
 if __name__ == "__main__":
     main()
