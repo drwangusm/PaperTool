@@ -308,24 +308,6 @@ class MainWindow(QtWidgets.QMainWindow):
         root_v.setSpacing(6)
         root_v.setContentsMargins(8, 8, 8, 8)
 
-        header = QtWidgets.QHBoxLayout()
-        icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(make_app_icon().pixmap(24, 24))
-        title_label = QtWidgets.QLabel("PaperTool")
-        tf = QtGui.QFont()
-        tf.setPointSize(13)
-        tf.setBold(True)
-        title_label.setFont(tf)
-        subtitle = QtWidgets.QLabel("Open-access paper mining  •  preview  •  selective download")
-        subtitle.setStyleSheet("color: #666;")
-        header.addWidget(icon_label)
-        header.addSpacing(6)
-        header.addWidget(title_label)
-        header.addSpacing(10)
-        header.addWidget(subtitle)
-        header.addStretch(1)
-        root_v.addLayout(header)
-
         # 查询与基础参数
         qgroup = QtWidgets.QGroupBox("查询与基础参数")
         qgrid = QtWidgets.QGridLayout(qgroup)
@@ -348,31 +330,67 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.maxSpin = QtWidgets.QSpinBox()
         self.maxSpin.setRange(1, 5000)
-        self.maxSpin.setValue(120)
+        self.maxSpin.setValue(999)
 
         self.topSpin = QtWidgets.QSpinBox()
         self.topSpin.setRange(1, 5000)
-        self.topSpin.setValue(600)
+        self.topSpin.setValue(999)
 
         self.rateSpin = QtWidgets.QDoubleSpinBox()
         self.rateSpin.setRange(0.1, 30.0)
         self.rateSpin.setSingleStep(0.1)
         self.rateSpin.setValue(1.0)
 
+        # 让年份框更紧凑
+        self.yearFrom.setFixedWidth(90)
+        self.yearTo.setFixedWidth(90)
+
+        # 让 max/top 更紧凑（可选）
+        self.maxSpin.setFixedWidth(90)
+        self.topSpin.setFixedWidth(90)
+
+        # 下载间隔更紧凑
+        self.rateSpin.setFixedWidth(90)
+
         qgrid.addWidget(mk_label("关键词（用逗号分隔）", 170), 0, 0)
         qgrid.addWidget(self.queryEdit, 0, 1, 1, 7)
 
-        qgrid.addWidget(mk_label("起始年份", 170), 1, 0)
+        qgrid.addWidget(mk_label("起始年份", 90), 1, 0)
         qgrid.addWidget(self.yearFrom, 1, 1)
+
         qgrid.addWidget(mk_label("截止年份", 90), 1, 2)
         qgrid.addWidget(self.yearTo, 1, 3)
-        qgrid.addWidget(mk_label("Max", 52), 1, 4)
+
+        qgrid.addWidget(mk_label("最大搜索数量", 52), 1, 4)
         qgrid.addWidget(self.maxSpin, 1, 5)
-        qgrid.addWidget(mk_label("Top", 52), 1, 6)
+
+        qgrid.addWidget(mk_label("最多保留数量", 52), 1, 6)
         qgrid.addWidget(self.topSpin, 1, 7)
 
-        qgrid.addWidget(mk_label("rate", 170), 2, 0)
-        qgrid.addWidget(self.rateSpin, 2, 1)
+        # ✅ 新增：下载间隔放在同一行 topSpin 后面
+        qgrid.addWidget(mk_label("下载间隔", 70), 1, 8)
+        qgrid.addWidget(self.rateSpin, 1, 9)
+
+        # 搜索模式选择
+        mode_group = QtWidgets.QGroupBox("搜索模式")
+        mode_layout = QtWidgets.QHBoxLayout(mode_group)
+        self.modeOA = QtWidgets.QRadioButton("OA论文（OpenAlex + arXiv）")
+        self.modeOA.setChecked(True)
+        self.modeNonOA = QtWidgets.QRadioButton("非OA出版商（CrossRef + Semantic Scholar）")
+        mode_layout.addWidget(self.modeOA)
+        mode_layout.addWidget(self.modeNonOA)
+        mode_layout.addStretch(1)
+        
+        # 出版商筛选（仅非OA模式使用）
+        self.publisherFilter = QtWidgets.QLineEdit()
+        self.publisherFilter.setPlaceholderText("指定出版商（如：Elsevier Springer IEEE），留空搜索所有")
+        self.publisherFilter.setEnabled(False)
+        mode_layout.addWidget(QtWidgets.QLabel("出版商筛选:"))
+        mode_layout.addWidget(self.publisherFilter, 1)
+        
+        self.modeNonOA.toggled.connect(self.publisherFilter.setEnabled)
+        
+        qgrid.addWidget(mode_group, 3, 0, 1, 8)
 
         root_v.addWidget(qgroup)
 
@@ -478,10 +496,11 @@ class MainWindow(QtWidgets.QMainWindow):
         previewLay.addLayout(filterRow)
 
         self.table = QtWidgets.QTableWidget()
-        self.table.setColumnCount(9)
+        self.table.setColumnCount(12)
         self.table.setHorizontalHeaderLabels([
             "rank", "year", "venue", "title", "is_oa", "has_code",
-            "download_status", "download_reason", "pdf_path"
+            "download_status", "download_reason", "pdf_path",
+            "publisher", "access_type", "journal_name"
         ])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -563,6 +582,15 @@ class MainWindow(QtWidgets.QMainWindow):
         args += ["--year-to", str(self.yearTo.value())]
         args += ["--max", str(self.maxSpin.value())]
         args += ["--top", str(self.topSpin.value())]
+        
+        # 非OA搜索模式
+        if self.modeNonOA.isChecked():
+            args += ["--non-oa"]
+            pub_filter = self.publisherFilter.text().strip()
+            if pub_filter:
+                pubs = [p.strip() for p in re.split(r"[，,\s]+", pub_filter) if p.strip()]
+                args += ["--publishers"] + pubs
+        
         return args
 
     def build_download_common_args(self):
@@ -647,7 +675,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.table.setRowCount(0)
             return
 
-        for col in ["venue", "landing_url", "oa_url", "source", "pdf_path", "download_status", "download_reason"]:
+        for col in ["venue", "landing_url", "oa_url", "source", "pdf_path", "download_status", "download_reason",
+                    "publisher", "access_type", "journal_name", "publisher_category", "volume", "issue", "pages"]:
             if col not in df.columns:
                 df[col] = ""
 
@@ -676,7 +705,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 v = str(row.get("venue", "")).lower()
                 s = str(row.get("download_status", "")).lower()
                 r = str(row.get("download_reason", "")).lower()
-                return (key in t) or (key in v) or (key in s) or (key in r)
+                p = str(row.get("publisher", "")).lower()
+                a = str(row.get("access_type", "")).lower()
+                j = str(row.get("journal_name", "")).lower()
+                return (key in t) or (key in v) or (key in s) or (key in r) or (key in p) or (key in a) or (key in j)
             df = df[df.apply(_hit, axis=1)]
 
         limit = int(self.previewLimitSpin.value())
@@ -695,13 +727,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.table.setColumnWidth(0, 70)   # rank
         self.table.setColumnWidth(1, 70)   # year
-        self.table.setColumnWidth(2, 240)  # venue
-        self.table.setColumnWidth(3, 640)  # title
+        self.table.setColumnWidth(2, 200)  # venue
+        self.table.setColumnWidth(3, 500)  # title
         self.table.setColumnWidth(4, 60)   # is_oa
         self.table.setColumnWidth(5, 80)   # has_code
-        self.table.setColumnWidth(6, 140)  # download_status
-        self.table.setColumnWidth(7, 170)  # download_reason
-        self.table.setColumnWidth(8, 380)  # pdf_path
+        self.table.setColumnWidth(6, 120)  # download_status
+        self.table.setColumnWidth(7, 150)  # download_reason
+        self.table.setColumnWidth(8, 300)  # pdf_path
+        self.table.setColumnWidth(9, 100)  # publisher
+        self.table.setColumnWidth(10, 90)  # access_type
+        self.table.setColumnWidth(11, 150) # journal_name
 
         for row_i in range(len(df_view)):
             row = df_view.iloc[row_i]
@@ -714,6 +749,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.table.setItem(row_i, 6, self._make_center_item(row.get("download_status", "")))
             self.table.setItem(row_i, 7, self._make_center_item(row.get("download_reason", "")))
             self.table.setItem(row_i, 8, self._make_center_item(row.get("pdf_path", "")))
+            self.table.setItem(row_i, 9, self._make_center_item(row.get("publisher", "")))
+            self.table.setItem(row_i, 10, self._make_center_item(row.get("access_type", "")))
+            self.table.setItem(row_i, 11, self._make_center_item(row.get("journal_name", row.get("venue", ""))))
 
         self.table.resizeRowsToContents()
 

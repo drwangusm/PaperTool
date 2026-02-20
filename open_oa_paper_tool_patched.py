@@ -26,6 +26,8 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 ARXIV_ENDPOINT = "http://export.arxiv.org/api/query"
 OPENALEX_ENDPOINT = "https://api.openalex.org/works"
+CROSSREF_ENDPOINT = "https://api.crossref.org/works"
+SEMANTIC_SCHOLAR_ENDPOINT = "https://api.semanticscholar.org/graph/v1/paper/search"
 USER_AGENT = "OpenOAPaperTool/1.0 (mailto:example@example.com)"
 DEFAULT_RATE = 3.0
 REQUEST_TIMEOUT = 20
@@ -38,6 +40,8 @@ CSV_COLUMNS = [
     "has_code","code_url","has_diagram","keywords_hit","note",
     # 下载写回字段（你之前要求的）
     "pdf_path","download_status","download_reason",
+    # 非OA出版商字段
+    "publisher","publisher_category","access_type","journal_name","volume","issue","pages",
 ]
 
 PUBLISHER_HINTS = [
@@ -53,6 +57,96 @@ TOP_VENUE_HINTS = [
     "cvpr","iccv","eccv","neurips","nips","iclr","icml",
     "acl","emnlp","naacl","coling","aaai","ijcai","jmlr","tpami","ijcv"
 ]
+
+# 非OA出版商分类
+NON_OA_PUBLISHERS = {
+    "Elsevier": {
+        "hosts": ["sciencedirect.com", "elsevier.com"],
+        "keywords": ["sciencedirect", "elsevier"],
+        "oa_status": "non_oa",
+        "category": "major_publisher"
+    },
+    "Springer": {
+        "hosts": ["springer.com", "link.springer.com"],
+        "keywords": ["springer"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "Wiley": {
+        "hosts": ["wiley.com", "onlinelibrary.wiley.com"],
+        "keywords": ["wiley"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "IEEE": {
+        "hosts": ["ieee.org", "ieeexplore.ieee.org"],
+        "keywords": ["ieee"],
+        "oa_status": "hybrid",
+        "category": "society"
+    },
+    "ACM": {
+        "hosts": ["acm.org", "dl.acm.org"],
+        "keywords": ["acm"],
+        "oa_status": "hybrid",
+        "category": "society"
+    },
+    "ACS": {
+        "hosts": ["acs.org", "pubs.acs.org"],
+        "keywords": ["acs", "american chemical society"],
+        "oa_status": "hybrid",
+        "category": "society"
+    },
+    "APS": {
+        "hosts": ["aps.org", "journals.aps.org"],
+        "keywords": ["aps", "physical society"],
+        "oa_status": "hybrid",
+        "category": "society"
+    },
+    "Nature": {
+        "hosts": ["nature.com"],
+        "keywords": ["nature"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "Science": {
+        "hosts": ["science.org", "sciencemag.org"],
+        "keywords": ["sciencemag", "science journal"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "Taylor & Francis": {
+        "hosts": ["tandfonline.com"],
+        "keywords": ["taylor", "francis"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "SAGE": {
+        "hosts": ["sagepub.com", "journals.sagepub.com"],
+        "keywords": ["sage"],
+        "oa_status": "hybrid",
+        "category": "major_publisher"
+    },
+    "Oxford": {
+        "hosts": ["oup.com", "oxfordjournals.org"],
+        "keywords": ["oxford", "oup"],
+        "oa_status": "hybrid",
+        "category": "university_press"
+    },
+    "Cambridge": {
+        "hosts": ["cambridge.org"],
+        "keywords": ["cambridge"],
+        "oa_status": "hybrid",
+        "category": "university_press"
+    }
+}
+
+# 出版商访问类型
+PUBLISHER_ACCESS_TYPES = {
+    "open_access": "完全开放获取",
+    "hybrid": "混合OA（部分收费）",
+    "non_oa": "传统订阅（需机构访问）",
+    "unknown": "未知"
+}
 
 # -------------------- venue enrichment --------------------
 def infer_venue_from_urls(venue: str, landing_url: str, oa_url: str, source: str) -> str:
@@ -183,9 +277,48 @@ class Paper:
     pdf_path: str = ""
     download_status: str = ""
     download_reason: str = ""
+    # 非OA出版商相关字段
+    publisher: str = ""  # 出版商名称
+    publisher_category: str = ""  # 出版商类别
+    access_type: str = ""  # 访问类型：open_access, hybrid, non_oa
+    journal_name: str = ""  # 期刊名称
+    volume: str = ""  # 卷号
+    issue: str = ""  # 期号
+    pages: str = ""  # 页码
 
     def key(self) -> Tuple[str, str, str]:
         return (_norm_title(self.title), (self.doi or "").lower(), (self.arxiv_id or "").lower())
+
+    def infer_publisher_info(self) -> None:
+        """根据URL和venue推断出版商信息"""
+        url = (self.oa_url or self.landing_url or "").strip()
+        venue = (self.venue or "").lower()
+        
+        if not url:
+            return
+            
+        host = urlparse(url).netloc.lower()
+        
+        for pub_name, pub_info in NON_OA_PUBLISHERS.items():
+            # 检查域名匹配
+            if any(h in host for h in pub_info["hosts"]):
+                self.publisher = pub_name
+                self.publisher_category = pub_info["category"]
+                self.access_type = pub_info["oa_status"]
+                return
+            
+            # 检查关键词匹配
+            if any(kw in venue for kw in pub_info["keywords"]):
+                self.publisher = pub_name
+                self.publisher_category = pub_info["category"]
+                self.access_type = pub_info["oa_status"]
+                return
+        
+        # 默认设置
+        if self.is_oa:
+            self.access_type = "open_access"
+        else:
+            self.access_type = "unknown"
 
 
 def search_arxiv(query_terms: List[str], year_from: Optional[int], year_to: Optional[int], max_results: int) -> List[Paper]:
@@ -343,16 +476,352 @@ def search_openalex(query_terms: List[str], year_from: Optional[int], year_to: O
     return papers
 
 
+def search_crossref(query_terms: List[str], year_from: Optional[int], year_to: Optional[int], max_results: int, 
+                   publisher_filter: Optional[List[str]] = None) -> List[Paper]:
+    """
+    使用CrossRef API搜索论文，支持非OA出版商
+    
+    Args:
+        query_terms: 搜索关键词列表
+        year_from: 起始年份
+        year_to: 截止年份
+        max_results: 最大结果数
+        publisher_filter: 出版商筛选列表，如["Elsevier", "Springer"]
+    """
+    papers: List[Paper] = []
+    rows = min(100, max_results)  # CrossRef限制每页最多100条
+    offset = 0
+    
+    # 构建查询
+    query = " ".join(query_terms)
+    
+    while len(papers) < max_results:
+        params = {
+            "query": query,
+            "rows": rows,
+            "offset": offset,
+            "sort": "relevance",
+            "order": "desc",
+            "select": "DOI,title,author,created,published-print,publisher,container-title,link,subtype,page,volume,issue"
+        }
+        
+        # 添加年份过滤
+        if year_from:
+            params["filter"] = f"from-pub-date:{year_from}"
+        if year_to:
+            filter_str = params.get("filter", "")
+            params["filter"] = filter_str + f",until-pub-date:{year_to}" if filter_str else f"until-pub-date:{year_to}"
+        
+        headers = {"User-Agent": USER_AGENT}
+        
+        try:
+            r = requests.get(CROSSREF_ENDPOINT, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
+            if r.status_code != 200:
+                print(f"[WARN] CrossRef API返回错误码: {r.status_code}")
+                break
+            
+            data = r.json()
+            items = data.get("message", {}).get("items", [])
+            
+            if not items:
+                break
+            
+            for item in items:
+                # 提取标题
+                titles = item.get("title", [])
+                title = titles[0] if titles else ""
+                
+                # 提取作者
+                authors_list = item.get("author", [])
+                authors = ", ".join([
+                    f"{a.get('given', '')} {a.get('family', '')}".strip()
+                    for a in authors_list[:5]  # 限制作者数量
+                ])
+                
+                # 提取年份
+                year = None
+                pub_date = item.get("published-print", {}).get("date-parts", [])
+                if not pub_date:
+                    pub_date = item.get("created", {}).get("date-parts", [])
+                if pub_date and len(pub_date[0]) > 0:
+                    year = pub_date[0][0]
+                
+                # 提取DOI
+                doi = item.get("DOI", "")
+                
+                # 提取期刊/venue
+                container = item.get("container-title", [])
+                journal_name = container[0] if container else ""
+                
+                # 提取出版商
+                publisher = item.get("publisher", "")
+                
+                # 提取链接
+                links = item.get("link", [])
+                landing_url = links[0].get("URL", "") if links else f"https://doi.org/{doi}" if doi else ""
+                
+                # 提取卷号、期号、页码
+                volume = item.get("volume", "")
+                issue = item.get("issue", "")
+                pages = item.get("page", "")
+                
+                # 检查出版商筛选
+                if publisher_filter and publisher:
+                    if not any(p.lower() in publisher.lower() for p in publisher_filter):
+                        continue
+                
+                paper = Paper(
+                    title=title,
+                    authors=authors,
+                    year=year,
+                    venue=journal_name,
+                    doi=doi,
+                    arxiv_id="",
+                    source="crossref",
+                    is_oa=0,  # CrossRef默认标记为非OA
+                    license="",
+                    oa_url="",
+                    landing_url=landing_url,
+                    has_code=0,
+                    code_url="",
+                    has_diagram=0,
+                    keywords_hit="",
+                    note="",
+                    publisher=publisher,
+                    journal_name=journal_name,
+                    volume=volume,
+                    issue=issue,
+                    pages=pages
+                )
+                
+                # 推断出版商信息
+                paper.infer_publisher_info()
+                papers.append(paper)
+                
+                if len(papers) >= max_results:
+                    break
+            
+            offset += rows
+            _sleep_with_rate(DEFAULT_RATE)
+            
+        except Exception as e:
+            print(f"[WARN] CrossRef搜索出错: {e}")
+            break
+    
+    print(f"[INFO] CrossRef返回 {len(papers)} 条")
+    return papers
+
+
+def search_semantic_scholar(query_terms: List[str], year_from: Optional[int], year_to: Optional[int], 
+                           max_results: int, fields: Optional[List[str]] = None) -> List[Paper]:
+    """
+    使用Semantic Scholar API搜索论文
+    这个API提供良好的非OA论文覆盖和引用信息
+    
+    Args:
+        query_terms: 搜索关键词列表
+        year_from: 起始年份
+        year_to: 截止年份
+        max_results: 最大结果数
+        fields: 要获取的额外字段
+    """
+    papers: List[Paper] = []
+    limit = min(100, max_results)
+    offset = 0
+    
+    # 默认字段
+    default_fields = [
+        "paperId", "title", "authors", "year", "venue", "publicationVenue",
+        "openAccessPdf", "externalIds", "fieldsOfStudy", "publicationTypes",
+        "citationCount", "referenceCount", "isOpenAccess"
+    ]
+    fields = fields or default_fields
+    
+    query = " ".join(query_terms)
+    
+    while len(papers) < max_results:
+        params = {
+            "query": query,
+            "limit": limit,
+            "offset": offset,
+            "fields": ",".join(fields)
+        }
+        
+        # 添加年份过滤（通过publicationDate过滤器）
+        filters = []
+        if year_from:
+            filters.append(f"year>={year_from}")
+        if year_to:
+            filters.append(f"year<={year_to}")
+        if filters:
+            params["publicationDateOrYear"] = f"{year_from or 1900}:{year_to or 2100}"
+        
+        headers = {"User-Agent": USER_AGENT}
+        
+        try:
+            r = requests.get(SEMANTIC_SCHOLAR_ENDPOINT, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
+            if r.status_code != 200:
+                print(f"[WARN] Semantic Scholar API返回错误码: {r.status_code}")
+                if r.status_code == 429:
+                    print("[INFO] 速率限制，等待更长时间...")
+                    time.sleep(5)
+                    continue
+                break
+            
+            data = r.json()
+            items = data.get("data", [])
+            total = data.get("total", 0)
+            
+            if not items:
+                break
+            
+            for item in items:
+                # 提取基本信息
+                title = item.get("title", "")
+                year = item.get("year")
+                
+                # 提取作者
+                authors_list = item.get("authors", [])
+                authors = ", ".join([a.get("name", "") for a in authors_list[:5]])
+                
+                # 提取venue/期刊信息
+                venue = item.get("venue", "")
+                pub_venue = item.get("publicationVenue", {})
+                if not venue and pub_venue:
+                    venue = pub_venue.get("name", "")
+                
+                # 提取DOI
+                external_ids = item.get("externalIds", {})
+                doi = external_ids.get("DOI", "")
+                arxiv_id = external_ids.get("ArXiv", "")
+                
+                # 提取OA信息
+                is_oa = 1 if item.get("isOpenAccess") else 0
+                oa_pdf = item.get("openAccessPdf", {})
+                oa_url = oa_pdf.get("url", "") if oa_pdf else ""
+                
+                # 提取出版商信息（从venue推断）
+                publisher = ""
+                if pub_venue:
+                    publisher = pub_venue.get("publisher", "")
+                
+                # 构建landing URL
+                paper_id = item.get("paperId", "")
+                landing_url = f"https://www.semanticscholar.org/paper/{paper_id}" if paper_id else ""
+                
+                paper = Paper(
+                    title=title,
+                    authors=authors,
+                    year=year,
+                    venue=venue,
+                    doi=doi,
+                    arxiv_id=arxiv_id,
+                    source="semantic_scholar",
+                    is_oa=is_oa,
+                    license="",
+                    oa_url=oa_url,
+                    landing_url=landing_url,
+                    has_code=0,
+                    code_url="",
+                    has_diagram=0,
+                    keywords_hit="",
+                    note=f"引用数: {item.get('citationCount', 0)}",
+                    publisher=publisher,
+                    journal_name=venue
+                )
+                
+                # 推断出版商信息
+                paper.infer_publisher_info()
+                papers.append(paper)
+                
+                if len(papers) >= max_results:
+                    break
+            
+            offset += limit
+            _sleep_with_rate(DEFAULT_RATE * 0.5)  # Semantic Scholar允许更快请求
+            
+            # 检查是否还有更多结果
+            if offset >= total:
+                break
+                
+        except Exception as e:
+            print(f"[WARN] Semantic Scholar搜索出错: {e}")
+            break
+    
+    print(f"[INFO] Semantic Scholar返回 {len(papers)} 条")
+    return papers
+
+
+def search_non_oa_publishers(query_terms: List[str], year_from: Optional[int], year_to: Optional[int],
+                            max_results: int, publishers: Optional[List[str]] = None,
+                            use_crossref: bool = True, use_semantic_scholar: bool = True) -> List[Paper]:
+    """
+    专门搜索非OA出版商的论文
+    
+    Args:
+        query_terms: 搜索关键词
+        year_from: 起始年份
+        year_to: 截止年份
+        max_results: 最大结果数
+        publishers: 指定要搜索的出版商列表，None表示搜索所有
+        use_crossref: 是否使用CrossRef
+        use_semantic_scholar: 是否使用Semantic Scholar
+    """
+    all_papers = []
+    
+    # 计算每个源的结果数
+    per_source = max_results // 2 if (use_crossref and use_semantic_scholar) else max_results
+    
+    if use_crossref:
+        print(f"[INFO] 使用 CrossRef 搜索非OA出版商...")
+        crossref_papers = search_crossref(
+            query_terms, year_from, year_to, per_source, 
+            publisher_filter=publishers
+        )
+        all_papers.extend(crossref_papers)
+    
+    if use_semantic_scholar:
+        print(f"[INFO] 使用 Semantic Scholar 搜索非OA出版商...")
+        ss_papers = search_semantic_scholar(
+            query_terms, year_from, year_to, per_source
+        )
+        # 筛选非OA或混合OA的论文
+        ss_papers = [p for p in ss_papers if p.access_type in ["non_oa", "hybrid", "unknown"]]
+        all_papers.extend(ss_papers)
+    
+    # 去重
+    seen = set()
+    unique_papers = []
+    for p in all_papers:
+        key = (p.doi.lower() if p.doi else "", _norm_title(p.title))
+        if key not in seen and key != ("", ""):
+            seen.add(key)
+            unique_papers.append(p)
+    
+    print(f"[INFO] 非OA出版商搜索结果：去重后 {len(unique_papers)} 条")
+    return unique_papers[:max_results]
+
+
 def write_csv(papers: List[Paper], csv_path: str):
     os.makedirs(os.path.dirname(os.path.abspath(csv_path)) or ".", exist_ok=True)
     rows = []
     for i, p in enumerate(papers, 1):
         oa_host = urlparse(p.oa_url or p.landing_url or "").netloc
+        # 确保Paper对象有新字段
+        publisher = getattr(p, 'publisher', '')
+        publisher_category = getattr(p, 'publisher_category', '')
+        access_type = getattr(p, 'access_type', '')
+        journal_name = getattr(p, 'journal_name', '')
+        volume = getattr(p, 'volume', '')
+        issue = getattr(p, 'issue', '')
+        pages = getattr(p, 'pages', '')
+        
         row = [
             i, p.title, p.authors, p.year or "", p.venue, p.doi, p.arxiv_id, p.source,
             p.is_oa, p.license, p.oa_url, oa_host, p.landing_url,
             p.has_code, p.code_url, p.has_diagram, p.keywords_hit, p.note,
-            p.pdf_path, p.download_status, p.download_reason
+            p.pdf_path, p.download_status, p.download_reason,
+            publisher, publisher_category, access_type, journal_name, volume, issue, pages
         ]
         rows.append(row)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
@@ -536,14 +1005,31 @@ def run_mine(args):
     query_terms = args.query
     year_from, year_to, max_results, top_k = args.year_from, args.year_to, args.max, args.top
     all_papers = []
-    print(f"[INFO] 使用 OpenAlex 搜索… 关键词: {query_terms}")
-    openalex_list = search_openalex(query_terms, year_from, year_to, max_results)
-    print(f"[INFO] OpenAlex 返回 {len(openalex_list)} 条")
-    print(f"[INFO] 使用 arXiv 搜索…")
-    arxiv_list = search_arxiv(query_terms, year_from, year_to, max_results)
-    print(f"[INFO] arXiv 返回 {len(arxiv_list)} 条")
-    all_papers.extend(openalex_list + arxiv_list)
-
+    
+    # 检查是否搜索非OA出版商
+    search_non_oa = getattr(args, 'non_oa', False)
+    non_oa_publishers = getattr(args, 'publishers', None)
+    
+    if search_non_oa:
+        print(f"[INFO] 启用非OA出版商搜索模式")
+        print(f"[INFO] 使用 CrossRef + Semantic Scholar 搜索非OA出版商论文…")
+        non_oa_list = search_non_oa_publishers(
+            query_terms, year_from, year_to, max_results, 
+            publishers=non_oa_publishers,
+            use_crossref=True, 
+            use_semantic_scholar=True
+        )
+        print(f"[INFO] 非OA出版商返回 {len(non_oa_list)} 条")
+        all_papers.extend(non_oa_list)
+    else:
+        print(f"[INFO] 使用 OpenAlex 搜索… 关键词: {query_terms}")
+        openalex_list = search_openalex(query_terms, year_from, year_to, max_results)
+        print(f"[INFO] OpenAlex 返回 {len(openalex_list)} 条")
+        print(f"[INFO] 使用 arXiv 搜索…")
+        arxiv_list = search_arxiv(query_terms, year_from, year_to, max_results)
+        print(f"[INFO] arXiv 返回 {len(arxiv_list)} 条")
+        all_papers.extend(openalex_list + arxiv_list)
+    
     uniq = {(p.key()): p for p in all_papers}.values()
     papers = list(uniq)[:top_k]
     print(f"[INFO] 去重后剩余 {len(papers)} 条，写入 CSV: {args.csv}")
@@ -621,45 +1107,107 @@ def run_download(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(
+        description="科研论文搜索下载工具 - 支持OA和非OA出版商",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  # 搜索OA论文（默认）
+  python %(prog)s mine --query "machine learning" --year-from 2020
+  
+  # 搜索非OA出版商论文
+  python %(prog)s mine --query "deep learning" --non-oa --max 200
+  
+  # 搜索特定期刊出版商（Elsevier, Springer等）
+  python %(prog)s mine --query "computer vision" --non-oa --publishers Elsevier Springer
+  
+  # 一键搜索并下载
+  python %(prog)s oneclick --query "nlp" --outdir ./pdfs
+
+支持的非OA出版商:
+  Elsevier, Springer, Wiley, IEEE, ACM, ACS, APS, 
+  Nature, Science, Taylor & Francis, SAGE, Oxford, Cambridge
+        """
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_mine = sub.add_parser("mine")
-    p_mine.add_argument("--query", nargs="+", required=True)
-    p_mine.add_argument("--year-from", type=int, default=None)
-    p_mine.add_argument("--year-to", type=int, default=None)
-    p_mine.add_argument("--max", type=int, default=120)
-    p_mine.add_argument("--top", type=int, default=600)
-    p_mine.add_argument("--csv", type=str, default="papers_ranked.csv")
+    p_mine = sub.add_parser("mine", help="搜索论文并生成CSV")
+    p_mine.add_argument("--query", nargs="+", required=True, help="搜索关键词（可多个）")
+    p_mine.add_argument("--year-from", type=int, default=None, help="起始年份")
+    p_mine.add_argument("--year-to", type=int, default=None, help="截止年份")
+    p_mine.add_argument("--max", type=int, default=120, help="每个源最大结果数")
+    p_mine.add_argument("--top", type=int, default=600, help="最终保留的最大结果数")
+    p_mine.add_argument("--csv", type=str, default="papers_ranked.csv", help="输出CSV文件路径")
+    # 非OA出版商搜索选项
+    p_mine.add_argument("--non-oa", dest="non_oa", action="store_true", 
+                       help="启用非OA出版商搜索模式（使用CrossRef和Semantic Scholar）")
+    p_mine.add_argument("--publishers", nargs="+", default=None,
+                       help="指定要搜索的出版商（如：Elsevier Springer IEEE）")
+    p_mine.add_argument("--list-publishers", dest="list_publishers", action="store_true",
+                       help="列出所有支持的非OA出版商")
 
-    p_dl = sub.add_parser("download")
-    p_dl.add_argument("--csv", type=str, required=True)
-    p_dl.add_argument("--outdir", type=str, required=True)
-    p_dl.add_argument("--rate", type=float, default=1.0)
-    p_dl.add_argument("--start", type=int, default=1)
-    p_dl.add_argument("--end", type=int, default=999999)
-    p_dl.add_argument("--overwrite", action="store_true")
-    p_dl.add_argument("--retry-failed", dest="retry_failed", action="store_true")
+    p_dl = sub.add_parser("download", help="下载PDF文件")
+    p_dl.add_argument("--csv", type=str, required=True, help="输入CSV文件路径")
+    p_dl.add_argument("--outdir", type=str, required=True, help="PDF输出目录")
+    p_dl.add_argument("--rate", type=float, default=1.0, help="下载速率限制（请求/秒）")
+    p_dl.add_argument("--start", type=int, default=1, help="起始行号")
+    p_dl.add_argument("--end", type=int, default=999999, help="结束行号")
+    p_dl.add_argument("--overwrite", action="store_true", help="覆盖已存在的文件")
+    p_dl.add_argument("--retry-failed", dest="retry_failed", action="store_true", 
+                     help="仅重试之前失败的下载")
 
-    p_one = sub.add_parser("oneclick")
-    p_one.add_argument("--query", nargs="+", required=True)
-    p_one.add_argument("--year-from", type=int, default=None)
-    p_one.add_argument("--year-to", type=int, default=None)
-    p_one.add_argument("--max", type=int, default=120)
-    p_one.add_argument("--top", type=int, default=600)
-    p_one.add_argument("--csv", type=str, default="papers_ranked.csv")
-    p_one.add_argument("--outdir", type=str, required=True)
-    p_one.add_argument("--rate", type=float, default=1.0)
-    p_one.add_argument("--start", type=int, default=1)
-    p_one.add_argument("--end", type=int, default=999999)
-    p_one.add_argument("--overwrite", action="store_true")
-    p_one.add_argument("--retry-failed", dest="retry_failed", action="store_true")
+    p_one = sub.add_parser("oneclick", help="搜索并一键下载")
+    p_one.add_argument("--query", nargs="+", required=True, help="搜索关键词")
+    p_one.add_argument("--year-from", type=int, default=None, help="起始年份")
+    p_one.add_argument("--year-to", type=int, default=None, help="截止年份")
+    p_one.add_argument("--max", type=int, default=120, help="每个源最大结果数")
+    p_one.add_argument("--top", type=int, default=600, help="最终保留的最大结果数")
+    p_one.add_argument("--csv", type=str, default="papers_ranked.csv", help="输出CSV文件路径")
+    p_one.add_argument("--outdir", type=str, required=True, help="PDF输出目录")
+    p_one.add_argument("--rate", type=float, default=1.0, help="下载速率限制")
+    p_one.add_argument("--start", type=int, default=1, help="起始行号")
+    p_one.add_argument("--end", type=int, default=999999, help="结束行号")
+    p_one.add_argument("--overwrite", action="store_true", help="覆盖已存在的文件")
+    p_one.add_argument("--retry-failed", dest="retry_failed", action="store_true", 
+                      help="仅重试之前失败的下载")
+    # 非OA出版商搜索选项
+    p_one.add_argument("--non-oa", dest="non_oa", action="store_true",
+                      help="启用非OA出版商搜索模式")
+    p_one.add_argument("--publishers", nargs="+", default=None,
+                      help="指定要搜索的出版商")
 
     return p
 
 
 def main():
     args = build_parser().parse_args()
+    
+    # 处理列出出版商命令
+    if getattr(args, 'list_publishers', False):
+        print("\n支持的非OA出版商列表：")
+        print("=" * 60)
+        for pub_name, pub_info in NON_OA_PUBLISHERS.items():
+            category_map = {
+                "major_publisher": "主要出版商",
+                "society": "学术协会",
+                "university_press": "大学出版社"
+            }
+            category = category_map.get(pub_info["category"], pub_info["category"])
+            access_map = {
+                "open_access": "完全开放获取",
+                "hybrid": "混合OA",
+                "non_oa": "传统订阅"
+            }
+            access = access_map.get(pub_info["oa_status"], pub_info["oa_status"])
+            print(f"\n  {pub_name}")
+            print(f"    类别: {category}")
+            print(f"    访问类型: {access}")
+            print(f"    域名: {', '.join(pub_info['hosts'][:2])}")
+        print("\n" + "=" * 60)
+        print("\n使用示例:")
+        print('  python open_oa_paper_tool_patched.py mine --query "AI" --non-oa --publishers Elsevier Springer')
+        return
+    
     if args.cmd == "mine":
         run_mine(args)
     elif args.cmd == "download":

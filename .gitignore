@@ -32,6 +32,10 @@ MANIFEST
 *.manifest
 *.spec
 
+dist/
+pdfs/
+sats/
+
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
@@ -50,6 +54,7 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
+*.csv
 
 # Translations
 *.mo
